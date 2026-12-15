@@ -202,10 +202,29 @@ docker run -d --name lx-hunter \
 
 ## 自动构建
 
-push 到 `main` 或打 `v*` 标签时，GitHub Actions 会自动构建 `linux/amd64` + `linux/arm64` 镜像并推到 GHCR（飞牛、群晖等 ARM NAS 可直接用）。PR 只构建不推送。
+两条独立工作流（`.github/workflows/`）：
+
+- **`build-pc.yml`（PC 便携版）**：打 `v*` 标签或手动 `workflow_dispatch` 触发，用 electron-builder 构建 Windows 便携版 exe，统一改名为 `lx-hunter-pc-<version>-x64.exe` 后挂到对应 Release（GitHub 会剥掉资产名里的非 ASCII 字符，所以上传前改名）。
+- **`docker-publish.yml`（Web/服务端镜像）**：
+  - 推 `main` **不构建**；只有打 `vX.Y.Z` 标签才出镜像，且标签版本须与 `package.json` 的 `version` 一致，否则工作流直接失败；
+  - beta 标签（如 `v1.16.0-beta.1`）构建但**不动 `latest`**；
+  - 手动 `workflow_dispatch` 构建 `test-<短 SHA>` 测试标签，不覆盖正式标签。
 
 ```bash
-docker pull ghcr.io/zues0077/lx-hunter:latest     # 或 :1.9.0
+docker pull ghcr.io/zues0077/lx-hunter:latest     # 正式标签 :1.15.2 等
+```
+
+运行时镜像基于 `node:22-alpine`，零 npm 依赖；PC 便携版基于 Electron，数据存 exe 同级 `userData`。当前版本 `1.15.2`（`package.json` 里 `name: lx-hunter-pc`，`license: GPL-3.0-or-later`）。
+
+## 测试脚本
+
+```bash
+npm test             # 全部套件（tests/tools/run-tests.js，164 个测试文件）
+npm run test:dist    # 打包产物自检（版本号、资源是否齐全）
+npm run test:sandbox # 只跑沙箱相关分组
+npm run test:serial  # 串行模式（默认并发跑）
+npm run test:group -- <分组>   # 指定测试分组
+npm run start:web    # 本地起 Web 版服务端（不打包 Electron）
 ```
 
 ## 安全提醒
@@ -264,8 +283,8 @@ lxserver 每次删除都会全量重载所有脚本。工具已内置保护：�
 ```
 src/core/      爬取、沙箱检测、判重、lxserver 客户端（纯 Node，PC/Docker 共用）
 src/server/    Web 服务端：把桌面版 IPC 一对一映射成 HTTP 路由 + SSE 事件推送
-src/renderer/  界面（桌面版与 Web 版共用同一套）
-tests/         18 个单测套件 + 成品自检
+src/renderer/  界面（桌面版与 Web 版共用同一套，Web 版资源由服务端下发）
+tests/         单测/成品自检/沙箱用例（当前 164 个 .js 测试文件，按分组 run-tests.js 调度）
 ```
 
 本地开发：`npm test` 跑全部测试，`npm run test:dist` 校验打包产物，`npm run start:web` 起 Web 版。
