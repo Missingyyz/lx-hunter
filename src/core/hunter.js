@@ -896,6 +896,29 @@ function sameAssetName (a, b) {
   return !!fa && fa === fb
 }
 
+/** 服务端启动即失败源的自动追更（与 _followUpdateTips 并列，复用其全部下载/身份护栏） */
+const FAILED_SOURCE_UPDATE_RE = /发现新版本|需要更新|请更新|版本过低|更新后使用|有新版本|update/i
+const FAILED_SOURCE_UPDATE_MAX = 10
+const FAILED_SOURCE_UPDATE_BUDGET_MS = 3 * 60 * 1000
+/** 服务端 status=failed 条目里抽出作者给出的更新地址（updateAlert 优先，其次 error 文本） */
+function failedSourceUpdateUrl(s) {
+  if (!s || s.status !== 'failed') return ''
+  const alert = s.updateAlert && typeof s.updateAlert === 'object' ? s.updateAlert : null
+  const alertUrl = (alert && (alert.updateUrl || alert.url)) || ''
+  const text = [alert && (alert.log || alert.msg || alert.message || ''), s.error || '']
+    .map(x => String(x || '')).join('\n')
+  // 识别「自报发现新版」：error/updateAlert 文案命中关键词，**或**带结构化 updateAlert.updateUrl
+  const hasUpdateClaim = FAILED_SOURCE_UPDATE_RE.test(text)
+  if (!hasUpdateClaim && !alertUrl) return ''
+  const url = alertUrl || s.updateUrl || ''
+  const v = checkUpdateTipUrl(url)
+  return v.ok ? v.url : ''
+}
+/** 新下载条目去重键：服务端 id + 作者更新地址（避免每轮重复下载同一份新版） */
+function failedSourceFollowKey(s, url) {
+  return String((s && s.id) || '') + '::' + String(url || '')
+}
+
 class Hunter {
   constructor(store, emit) {
     this.store = store
@@ -3693,8 +3716,13 @@ class Hunter {
       await this._autoDeepPendingDuels(cfg)
     }
     // P-1432（v1.13.8）：脚本更新信号追更（updateUrl 指向的新版脚本入库走全管线）
-    if (cfg.autoFollowScriptUpdate !== false && !this.cancelRequested) {
+    if (cfg && cfg.autoFollowScriptUpdate !== false && !this.cancelRequested) {
       await this._followUpdateTips(cfg)
+    }
+    // 服务端「启动即失败、自报发现新版」的源：独立追更链，不影响 _followUpdateTips 行为
+    if (cfg && cfg.autoFollowScriptUpdate !== false && cfg.autoFollowFailedSourceUpdate !== false &&
+        (cfg.autoFollowPolicy || 'all') !== 'off' && !this.cancelRequested) {
+      try { await this._followFailedSourceUpdate(cfg) } catch (e) { /* 追更失败不影响检测结论 */ }
     }
     // P-1434 ④：逐源一行摘要（平台级结果一目了然）；usable=0 用 error 级
     for (const e of list) {
@@ -5636,6 +5664,87 @@ class Hunter {
   }
 
   /**
+   * 服务端「启动即失败、自报发现新版」源的自动追更（v1.15.x）。
+   *
+   * 背景：长青系这类脚本在 init 阶段发现线上新版后 console.log + return，不调用 inited，
+   * 于是服务端体检判 failed、error 里写着「发现新版本 vX…请更新后使用」。它们走不到
+   * lx.request 响应嗅探 / lx.send('updateAlert')，现有 updateTips 通道抓不到信号。
+   * 但服务端 list 条目里带着 status/error/updateAlert，作者给出的 updateUrl 就在这里。
+   *
+   * 做法（最小改动）：把这类条目的 updateAlert.updateUrl 转成一个临时 updateTip，
+   * 塞进「本地同名条目」的 updateTips 后复用 _followUpdateTips 的**全部**护栏
+   * （URL / 解析 IP / 逐跳 guard / 内容身份 / 同名裁决），不另写第二套下载链。
+   * 去重走独立账本 failedSourceUpdateUrls（成功才写），与 followedUpdateUrls 不混用。
+   * 身份不符 / 拉取失败 → _followUpdateTips 不入库；其中「内容身份不符」会走 manualReason
+   * 分支把 url 写进原账本 followedUpdateUrls，从而自然冷却（同一个误报地址只请求一次）。
+   * 红线：名字身份校验是硬闸，绝不能把「长青SVIP音源」新版覆盖到花瓣源/SVIP音源上。
+   */
+  async _followFailedSourceUpdate(cfg) {
+    // 总闸自检（调用点已有同样判断，这里再兜一层：方法被单测/其它路径直接调用时也守规矩）
+    if (!cfg || cfg.autoFollowScriptUpdate === false || cfg.autoFollowFailedSourceUpdate === false ||
+        (cfg.autoFollowPolicy || 'all') === 'off') return
+    let svc
+    try { svc = this._active() } catch (e) { return }   // 没配账号：静默跳过，不影响主流程
+    let serverList
+    try { serverList = await svc.adapter.list(svc.acct) } catch (e) {
+      this.log('启动失败源追更：读取服务端列表失败，跳过：' + String((e && e.message) || e).slice(0, 100), '采集', 'warn')
+      return
+    }
+    if (!Array.isArray(serverList) || !serverList.length) return
+
+    const startedAt = Date.now()
+    let followed = 0
+    const local = this.store.getSources()
+    for (const s of serverList) {
+      if (!s || s.status !== 'failed' || this.cancelRequested) continue
+      if (followed >= FAILED_SOURCE_UPDATE_MAX || Date.now() - startedAt > FAILED_SOURCE_UPDATE_BUDGET_MS) break
+      const url = failedSourceUpdateUrl(s)
+      if (!url) continue
+      const key = failedSourceFollowKey(s, url)
+      // 本地同名条目（服务端条目 name 即脚本 lxName）作为身份校验与入库来源
+      const srvName = String(s.name || s.lxName || s.filename || '').replace(/\.js$/i, '')
+      const e = local.find(x => x && !x.fromServer && !x.deprecated &&
+        normName(x.lxName || x.scriptName || x.name) === normName(srvName))
+      if (!e) continue
+      e.failedSourceUpdateUrls = Array.isArray(e.failedSourceUpdateUrls) ? e.failedSourceUpdateUrls : []
+      if (e.failedSourceUpdateUrls.includes(key)) continue
+
+      // 构造临时 tip，复用 _followUpdateTips 的全部护栏；成功与否按账本增量判断
+      const tip = { url, msg: String((s.updateAlert && (s.updateAlert.log || s.updateAlert.msg)) || s.error || ''), at: Date.now() }
+      if (!Array.isArray(e.updateTips)) e.updateTips = []
+      // 成功判定基线：调用前后对比「fromUpdateTip=本条且 verified 的新版」集合 + followedUpdateUrls 增量。
+      // 身份不符走 manualReason 分支：只写原账本 followedUpdateUrls（起到冷却作用），
+      // 不写独立账本 failedSourceUpdateUrls → 这里不算成功，但下轮会被原账本挡住不再请求。
+      const before = e.followedUpdateUrls ? e.followedUpdateUrls.slice() : []
+      const verifiedIds = () => Object.values(this.store.db.sources || {}).filter(x =>
+        x && x.fromUpdateTip === e.id && x.updateTipVerified === true).map(x => x.id)
+      const beforeIds = verifiedIds()
+      e.updateTips.push(tip)
+      if (e.updateTips.length > 5) e.updateTips = e.updateTips.slice(-5)
+      try {
+        await this._followUpdateTips(Object.assign({}, cfg, {
+          autoFollowPolicy: 'all',   // 服务端自报新版一律按「跟进」处理，策略档不拦这类硬信号
+          aiFollowVeto: 'off'        // 不额外触发 AI 否决；URL/DNS/身份护栏照常全过
+        }))
+      } finally {
+        // 无论成败都移除临时 tip，绝不污染条目正常的 updateTips 展示
+        const idx = e.updateTips.indexOf(tip)
+        if (idx >= 0) e.updateTips.splice(idx, 1)
+      }
+      // 真入库（含「内容已在库算已最新」）才算跟进成功；manualReason 分支不算。
+      const gotNew = verifiedIds().some(id => beforeIds.indexOf(id) < 0) ||
+        ((e.followedUpdateUrls || []).length > before.length && !tip.manualReason)
+      if (gotNew) {
+        e.failedSourceUpdateUrls.push(key)
+        followed++
+        this.log(`启动失败源追更：新版已入库（${srvName || e.lxName || e.id}）→ 待检测`, '采集', 'info')
+      }
+      this.store.saveDb()
+    }
+    if (followed) this.log(`启动失败源追更完成：跟进 ${followed} 条`, '采集', 'info')
+  }
+
+  /**
    * P-1432（R3 用户裁决）：同名并存组自动深检跟进。
    *
    * 背景：H2 完整性守卫让 quick 条目的同名对决转为 pendingDuel（并存堆积）——
@@ -6492,6 +6601,11 @@ class Hunter {
     // 的高频路径（12h 全量 aliveLxIds），这里不跟进的话信号要等下一轮检测才被处理。
     if (cfg && cfg.autoFollowScriptUpdate !== false && !this.cancelRequested) {
       try { await this._followUpdateTips(cfg) } catch (e) { /* 追更失败不影响巡检结论 */ }
+    }
+    // 服务端「启动即失败、自报发现新版」的源：独立追更链（与检测收尾同口径）
+    if (cfg && cfg.autoFollowScriptUpdate !== false && cfg.autoFollowFailedSourceUpdate !== false &&
+        (cfg.autoFollowPolicy || 'all') !== 'off' && !this.cancelRequested) {
+      try { await this._followFailedSourceUpdate(cfg) } catch (e) { /* 追更失败不影响巡检结论 */ }
     }
     this.job.running = false
     this.emit('job', { running: false, type: 'patrol', done: true, cancelled: this.cancelRequested, summary: { total: items.length, ok, disabled, unknown, reEnabled, deleted } })

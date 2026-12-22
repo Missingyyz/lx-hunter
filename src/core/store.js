@@ -169,6 +169,10 @@ const DEFAULT_CONFIG = {
   //   substantive=按更新说明过滤，只追写明修复/新功能的实质更新；
   //   off=关闭追更（等同 autoFollowScriptUpdate:false）。
   autoFollowPolicy: 'all',
+  // 服务端「启动即失败、自报发现新版」的源自动追更（总闸 autoFollowScriptUpdate AND 本开关）。
+  // 与 _followUpdateTips 并列：从服务端 /api/custom-source/list 的 status/error/updateAlert
+  // 提取作者给出的 updateUrl，经同一套 URL/DNS/内容身份护栏验真后入库；关掉即零请求、零行为。
+  autoFollowFailedSourceUpdate: true,
   // v1.15.x 阶段B：追更地址的 AI 安全否决（单向否决，AI 只回答"安不安全"，不决定追不追）。
   //   off（默认）=完全不调 AI＝现网行为；
   //   shadow=调 AI 产 danger 标记 + 旁路日志，但 danger=true 也**不真阻断**，仅供影子观察；
